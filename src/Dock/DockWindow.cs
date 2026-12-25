@@ -178,6 +178,7 @@ namespace DockBar
         private WinEventDelegate trayOverflowEventDelegate;
         private IntPtr trayOverflowEventHook;
         private int trayOverflowHookGeneration;
+        private bool trayPopupBelowTopBar;
         private int trayPopupAnchorX;
         private int trayPopupAnchorY;
         private int trayPopupBarLeft;

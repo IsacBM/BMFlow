@@ -13,7 +13,6 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
-using Forms = System.Windows.Forms;
 using Ellipse = System.Windows.Shapes.Ellipse;
 
 namespace DockBar
@@ -29,13 +28,20 @@ namespace DockBar
         private const int WindowStyleIndex = -20;
         private const int ToolWindowStyle = 0x00000080;
         private const int DwmColorizationColorChanged = 0x0320;
+        private const int AppBarPositionChanged = 1;
+        private const int MouseActivate = 0x0021;
+        private const int MouseActivateNoActivate = 3;
+        private const int LeftButtonDown = 0x0201;
+        private const int DisplaySettleAttempts = 5;
 
         private readonly DockWindow dock;
         private readonly DispatcherTimer refreshTimer;
+        private readonly DispatcherTimer displaySettleTimer;
         private readonly Border surface;
         private readonly Image activeIcon;
         private readonly TextBlock activeTitle;
         private readonly StackPanel workspaceStrip;
+        private readonly TextBlock trayArrowText;
         private readonly TextBlock networkText;
         private readonly TextBlock bluetoothText;
         private readonly TextBlock volumeText;
@@ -44,6 +50,10 @@ namespace DockBar
         private readonly TextBlock clockText;
         private IntPtr handle;
         private bool appBarRegistered;
+        private uint appBarCallbackMessage;
+        private int displaySettleTicks;
+        private AppBarRectangle appliedMonitor;
+        private AppBarRectangle appliedBounds;
         private string lastTheme = String.Empty;
         private string lastActiveTitle = String.Empty;
         private int lastWorkspaceCount = -1;
@@ -71,10 +81,11 @@ namespace DockBar
             ShowActivated = false;
             SnapsToDevicePixels = true;
 
-            var root = new Grid { Height = BarHeight };
+            // Sem altura fixa: em escalas fracionadas a janela arredonda para
+            // pixels inteiros e o fundo precisa preencher toda a sua altura.
+            var root = new Grid();
             surface = new Border
             {
-                Height = BarHeight,
                 BorderThickness = new Thickness(0),
                 Padding = new Thickness(10, 0, 10, 0),
                 Child = root
@@ -129,6 +140,12 @@ namespace DockBar
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Right
             };
+            trayArrowText = GlyphText("\uE70D", "Mostrar aplicativos em segundo plano");
+            trayArrowText.FontSize = 11;
+            trayArrowText.Background = Brushes.Transparent;
+            trayArrowText.Padding = new Thickness(0, 6, 0, 6);
+            trayArrowText.MouseLeftButtonUp += delegate { dock.OpenTrayOverflowFromTopBar(trayArrowText, surface); };
+            right.Children.Add(trayArrowText);
             languageText = ItemText(CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.ToUpperInvariant(), 10.5, FontWeights.SemiBold);
             languageText.Opacity = .88;
             languageText.ToolTip = "Idioma atual";
@@ -165,11 +182,21 @@ namespace DockBar
             Closed += delegate
             {
                 refreshTimer.Stop();
+                displaySettleTimer.Stop();
                 if (windowSource != null) windowSource.RemoveHook(WindowMessageHook);
                 RemoveAppBar();
             };
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
             Closed += delegate { SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; };
+
+            // O Explorer pode publicar a nova área de trabalho só depois do aviso
+            // de troca de tela, então reaplicamos a posição até ela estabilizar.
+            displaySettleTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+            displaySettleTimer.Tick += delegate
+            {
+                PositionAppBar();
+                if (++displaySettleTicks >= DisplaySettleAttempts) displaySettleTimer.Stop();
+            };
 
             refreshTimer = new DispatcherTimer(DispatcherPriority.Background)
             {
@@ -206,6 +233,7 @@ namespace DockBar
         private void RefreshAll()
         {
             if (!IsVisible) return;
+            EnsureAppBarBounds();
             ApplyTheme();
             RefreshActiveWindow();
             RefreshWorkspaceStrip();
@@ -491,6 +519,20 @@ namespace DockBar
         {
             if (message == DwmColorizationColorChanged)
                 ApplySystemAccentColor(unchecked((uint)wParam.ToInt64()));
+            else if (appBarCallbackMessage != 0 && (uint)message == appBarCallbackMessage)
+            {
+                if (wParam.ToInt64() == AppBarPositionChanged)
+                    Dispatcher.BeginInvoke(new Action(PositionAppBar));
+                handled = true;
+            }
+            else if (message == MouseActivate && trayArrowText.IsMouseOver &&
+                     ((lParam.ToInt64() >> 16) & 0xFFFF) == LeftButtonDown)
+            {
+                // Não toma o foco: assim um segundo clique na seta fecha o painel
+                // em vez de o Explorer fechá-lo antes e o clique abri-lo de novo.
+                handled = true;
+                return new IntPtr(MouseActivateNoActivate);
+            }
             return IntPtr.Zero;
         }
 
@@ -517,15 +559,22 @@ namespace DockBar
         {
             Dispatcher.BeginInvoke(new Action(delegate
             {
+                if (!IsLoaded) return;
                 RemoveAppBar();
                 RegisterAppBar();
+                displaySettleTicks = 0;
+                displaySettleTimer.Stop();
+                displaySettleTimer.Start();
             }));
         }
 
         private void RegisterAppBar()
         {
             if (handle == IntPtr.Zero || appBarRegistered) return;
+            if (appBarCallbackMessage == 0)
+                appBarCallbackMessage = RegisterWindowMessage("BMFlow.TopBar.AppBar");
             var data = NewAppBarData();
+            data.CallbackMessage = appBarCallbackMessage;
             SHAppBarMessage(AppBarNew, ref data);
             appBarRegistered = true;
             PositionAppBar();
@@ -533,31 +582,105 @@ namespace DockBar
 
         private void PositionAppBar()
         {
-            if (!appBarRegistered) return;
-            Forms.Screen screen = Forms.Screen.PrimaryScreen;
-            PresentationSource source = PresentationSource.FromVisual(this);
-            Matrix toDevice = source == null ? Matrix.Identity : source.CompositionTarget.TransformToDevice;
-            int barHeightPixels = Math.Max(1, (int)Math.Round(BarHeight * toDevice.M22));
-            var data = NewAppBarData();
-            data.Edge = AppBarEdgeTop;
-            data.Rectangle = new AppBarRectangle
+            if (!appBarRegistered || handle == IntPtr.Zero) return;
+            // A escala do processo fica congelada na do início. Trabalhar em pixels
+            // físicos mantém a barra correta quando a tela principal muda depois.
+            IntPtr previousContext = EnterPhysicalPixels();
+            try
             {
-                Left = screen.Bounds.Left,
-                Top = screen.Bounds.Top,
-                Right = screen.Bounds.Right,
-                Bottom = screen.Bounds.Top + barHeightPixels
-            };
-            SHAppBarMessage(AppBarQueryPos, ref data);
-            data.Rectangle.Bottom = data.Rectangle.Top + barHeightPixels;
-            SHAppBarMessage(AppBarSetPos, ref data);
+                AppBarRectangle monitor;
+                int barHeightPixels;
+                if (!TryReadPrimaryMonitor(previousContext != IntPtr.Zero, out monitor, out barHeightPixels)) return;
 
-            Matrix fromDevice = source == null ? Matrix.Identity : source.CompositionTarget.TransformFromDevice;
-            Point topLeft = fromDevice.Transform(new Point(data.Rectangle.Left, data.Rectangle.Top));
-            Point bottomRight = fromDevice.Transform(new Point(data.Rectangle.Right, data.Rectangle.Top + barHeightPixels));
-            Left = topLeft.X;
-            Top = topLeft.Y;
-            Width = Math.Max(1, bottomRight.X - topLeft.X);
-            Height = Math.Max(1, bottomRight.Y - topLeft.Y);
+                var data = NewAppBarData();
+                data.Edge = AppBarEdgeTop;
+                data.Rectangle = monitor;
+                data.Rectangle.Bottom = monitor.Top + barHeightPixels;
+                SHAppBarMessage(AppBarQueryPos, ref data);
+                data.Rectangle.Bottom = data.Rectangle.Top + barHeightPixels;
+                SHAppBarMessage(AppBarSetPos, ref data);
+
+                appliedMonitor = monitor;
+                appliedBounds = data.Rectangle;
+                SetWindowPos(handle, IntPtr.Zero,
+                    appliedBounds.Left,
+                    appliedBounds.Top,
+                    Math.Max(1, appliedBounds.Right - appliedBounds.Left),
+                    barHeightPixels,
+                    0x0004 | 0x0010); // SWP_NOZORDER | SWP_NOACTIVATE
+            }
+            finally { LeavePhysicalPixels(previousContext); }
+        }
+
+        private void EnsureAppBarBounds()
+        {
+            if (!appBarRegistered || handle == IntPtr.Zero) return;
+            bool outdated;
+            IntPtr previousContext = EnterPhysicalPixels();
+            try
+            {
+                AppBarRectangle monitor;
+                AppBarRectangle current;
+                int barHeightPixels;
+                if (!TryReadPrimaryMonitor(previousContext != IntPtr.Zero, out monitor, out barHeightPixels) ||
+                    !GetWindowRect(handle, out current)) return;
+                outdated = !SameRectangle(monitor, appliedMonitor, 0) ||
+                           !SameRectangle(current, appliedBounds, 2) ||
+                           appliedBounds.Bottom - appliedBounds.Top != barHeightPixels;
+            }
+            finally { LeavePhysicalPixels(previousContext); }
+            if (outdated) PositionAppBar();
+        }
+
+        private bool TryReadPrimaryMonitor(bool physicalPixels, out AppBarRectangle bounds, out int barHeightPixels)
+        {
+            bounds = new AppBarRectangle();
+            barHeightPixels = BarHeight;
+            // Lê direto do Windows: Forms.Screen guarda em cache os limites antigos.
+            IntPtr monitor = MonitorFromPoint(new MonitorPoint(), 1);
+            var info = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
+            if (monitor == IntPtr.Zero || !GetMonitorInfo(monitor, ref info)) return false;
+            bounds = info.Monitor;
+            if (bounds.Right <= bounds.Left || bounds.Bottom <= bounds.Top) return false;
+
+            PresentationSource source = PresentationSource.FromVisual(this);
+            double scale = source == null || source.CompositionTarget == null
+                ? 1
+                : source.CompositionTarget.TransformToDevice.M22;
+            if (physicalPixels)
+            {
+                try
+                {
+                    uint dpiX;
+                    uint dpiY;
+                    if (GetDpiForMonitor(monitor, 0, out dpiX, out dpiY) == 0 && dpiY > 0) scale = dpiY / 96.0;
+                }
+                catch (DllNotFoundException) { }
+                catch (EntryPointNotFoundException) { }
+            }
+            barHeightPixels = Math.Max(1, (int)Math.Ceiling(BarHeight * scale - .01));
+            return true;
+        }
+
+        private static bool SameRectangle(AppBarRectangle first, AppBarRectangle second, int tolerance)
+        {
+            return Math.Abs(first.Left - second.Left) <= tolerance &&
+                   Math.Abs(first.Top - second.Top) <= tolerance &&
+                   Math.Abs(first.Right - second.Right) <= tolerance &&
+                   Math.Abs(first.Bottom - second.Bottom) <= tolerance;
+        }
+
+        private static IntPtr EnterPhysicalPixels()
+        {
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2; indisponível em versões
+            // antigas do Windows, onde seguimos nas coordenadas do processo.
+            try { return SetThreadDpiAwarenessContext(new IntPtr(-4)); }
+            catch (EntryPointNotFoundException) { return IntPtr.Zero; }
+        }
+
+        private static void LeavePhysicalPixels(IntPtr previousContext)
+        {
+            if (previousContext != IntPtr.Zero) SetThreadDpiAwarenessContext(previousContext);
         }
 
         private void RemoveAppBar()
@@ -600,6 +723,46 @@ namespace DockBar
             public int Right;
             public int Bottom;
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MonitorPoint
+        {
+            public int X;
+            public int Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MonitorInfo
+        {
+            public int Size;
+            public AppBarRectangle Monitor;
+            public AppBarRectangle WorkArea;
+            public uint Flags;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromPoint(MonitorPoint point, uint flags);
+
+        [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetWindowRect(IntPtr window, out AppBarRectangle bounds);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "RegisterWindowMessageW")]
+        private static extern uint RegisterWindowMessage(string message);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
+        [DllImport("shcore.dll")]
+        private static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint dpiX, out uint dpiY);
 
         [DllImport("shell32.dll")]
         private static extern UIntPtr SHAppBarMessage(uint message, ref AppBarData data);
