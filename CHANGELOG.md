@@ -2,6 +2,17 @@
 
 Todas as mudanças relevantes serão registradas neste arquivo. O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o projeto pretende adotar [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [Não lançado]
+
+### Adicionado
+
+- Seta na barra superior para abrir os ícones ocultos do Windows e acessar ou encerrar aplicativos em segundo plano, com o painel posicionado logo abaixo dela.
+
+### Corrigido
+
+- Barra superior não fica mais presa à largura antiga ao conectar um monitor maior, trocar a tela principal ou mudar a resolução ou a escala com a B.M Flow aberta.
+- Fundo da barra superior agora preenche toda a sua altura em escalas fracionadas.
+
 ## [0.4.0] - 2026-11-19
 
 ### Adicionado

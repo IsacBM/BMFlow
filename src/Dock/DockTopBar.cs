@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using System.Windows;
 using System.Windows.Media;
 
 namespace DockBar
@@ -149,6 +150,11 @@ namespace DockBar
                 BatteryLow = battery.Low,
                 BatteryCharging = battery.Charging
             };
+        }
+
+        internal void OpenTrayOverflowFromTopBar(FrameworkElement arrow, FrameworkElement bar)
+        {
+            OpenTrayOverflow(arrow, bar, true);
         }
 
         private void RefreshTopBarWorkspaces()

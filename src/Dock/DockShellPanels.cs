@@ -529,7 +529,13 @@ namespace DockBar
 
         private void OpenTrayOverflow()
         {
-            PrepareTrayOverflowHook();
+            OpenTrayOverflow(trayArrowText, dockShell, false);
+        }
+
+        private void OpenTrayOverflow(FrameworkElement arrowElement, FrameworkElement barElement, bool belowTopBar)
+        {
+            trayPopupBelowTopBar = belowTopBar;
+            PrepareTrayOverflowHook(arrowElement, barElement);
             if (TryInvokeTrayChevron())
             {
                 ScheduleTrayOverflowPosition();
@@ -553,13 +559,13 @@ namespace DockBar
             delay.Start();
         }
 
-        private void PrepareTrayOverflowHook()
+        private void PrepareTrayOverflowHook(FrameworkElement arrowElement, FrameworkElement barElement)
         {
             try
             {
-                Point arrow = trayArrowText.PointToScreen(new Point(trayArrowText.ActualWidth / 2, trayArrowText.ActualHeight / 2));
-                Point bar = dockShell.PointToScreen(new Point(0, 0));
-                Point barBottomRight = dockShell.PointToScreen(new Point(dockShell.ActualWidth, dockShell.ActualHeight));
+                Point arrow = arrowElement.PointToScreen(new Point(arrowElement.ActualWidth / 2, arrowElement.ActualHeight / 2));
+                Point bar = barElement.PointToScreen(new Point(0, 0));
+                Point barBottomRight = barElement.PointToScreen(new Point(barElement.ActualWidth, barElement.ActualHeight));
                 var screen = Forms.Screen.FromPoint(new Drawing.Point((int)Math.Round(arrow.X), (int)Math.Round(arrow.Y)));
                 trayPopupAnchorX = (int)Math.Round(arrow.X);
                 trayPopupAnchorY = (int)Math.Round(arrow.Y);
@@ -643,7 +649,12 @@ namespace DockBar
             if (width <= 0 || height <= 0) return false;
             int left;
             int top;
-            if (IsDockLeft)
+            if (trayPopupBelowTopBar)
+            {
+                left = trayPopupAnchorX - width / 2;
+                top = trayPopupBarBottom + 8;
+            }
+            else if (IsDockLeft)
             {
                 left = trayPopupBarRight + 8;
                 top = trayPopupAnchorY - height / 2;
